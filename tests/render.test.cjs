@@ -128,6 +128,56 @@ describe('cover rendering', () => {
 });
 
 describe('heading-free sleep screen', () => {
+  it('ends very long titles and authors with an ellipsis', () => {
+    const books = Array.from({ length: 9 }, (_, index) => ({
+      path: `/long-${index}.epub`,
+      title: 'Очень длинное название книги '.repeat(30),
+      author: 'Очень длинное имя автора '.repeat(20),
+    }));
+    const svg = bookshelf.renderSvg(books);
+    const labels = [...svg.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g)].map((match) => match[1]);
+
+    assert(labels.length >= 18);
+    assert(labels.some((label) => label.endsWith('...')));
+    assert(labels.every((label) => label.length < books[0].title.length));
+    assert(labels.some((label) => label.startsWith('Очень длинное имя') && label.endsWith('...')));
+  });
+
+  it('keeps a readable Picnic title intact and reserves room for all three dots on longer labels', () => {
+    const books = Array.from({ length: 3 }, (_, index) => ({
+      path: `/text-${index}.epub`,
+      title: 'Пикник на обочине',
+      author: 'А. и Б. Стругацкие',
+    }));
+    let activeWidth = 235;
+    const context = {
+      font: '',
+      measureText(text) {
+        return { width: text === books[2].title ? activeWidth : Array.from(text).length * 12 };
+      },
+    };
+    const initial = bookshelf.renderSvg(books, {}, context);
+    assert(initial.includes('>Пикник на обочине</text>'));
+    assert(initial.includes('textLength="192"'));
+
+    activeWidth = 241;
+    const beyondLimit = bookshelf.renderSvg(books, {}, context);
+    const spineLabel = beyondLimit.match(/<text\b[^>]*textLength="192"[^>]*>([^<]*)<\/text>/);
+    assert(spineLabel[1].endsWith('...'), 'Compression must stay within 20%');
+
+    books[2].title = 'Название, которое намного длиннее допустимого';
+    activeWidth = 600;
+    const shortened = bookshelf.renderSvg(books, {}, context);
+    const labels = [...shortened.matchAll(/<text\b[^>]*>([^<]*)<\/text>/g)].map(
+      (match) => match[1],
+    );
+    const truncated = labels.find((label) => label.startsWith('Название') && label.endsWith('...'));
+    assert(truncated);
+    assert(context.measureText(truncated).width <= 192 / 0.8);
+    assert(context.measureText(truncated.slice(0, -3) + 'x...').width > 192 / 0.8);
+    assert(context.measureText(truncated).width > 192 / 0.9, 'More letters fit than before');
+  });
+
   it('ignores legacy headings and their former white backing in SVG', () => {
     for (const heading of ["Reader's bookshelf", 'Bookshelf', 'REMOVE_OLD_TITLE']) {
       const svg = bookshelf.renderSvg([], {

@@ -349,6 +349,35 @@
       return size;
     }
 
+    function ellipsize(text, width, size, family = 'Georgia') {
+      if (measureText(text, size, family) <= width) return text;
+      const ellipsis = '...';
+      if (measureText(ellipsis, size, family) > width) return '';
+      const characters = Array.from(text);
+      let start = 0;
+      let end = characters.length;
+      while (start < end) {
+        const middle = Math.ceil((start + end) / 2);
+        const candidate = characters.slice(0, middle).join('').trimEnd() + ellipsis;
+        if (measureText(candidate, size, family) <= width) start = middle;
+        else end = middle - 1;
+      }
+      return characters.slice(0, start).join('').trimEnd() + ellipsis;
+    }
+
+    function fitLabel(text, width, size, family = 'Georgia') {
+      const measuredWidth = measureText(text, size, family);
+      if (measuredWidth <= width) return { text, fit: '' };
+      // Preserve font height and allow up to 20% narrower letters before truncating.
+      const minimumWidthScale = 0.8;
+      const fittedText = ellipsize(text, width / minimumWidthScale, size, family);
+      const fit =
+        measureText(fittedText, size, family) > width
+          ? ` textLength="${width}" lengthAdjust="spacingAndGlyphs"`
+          : '';
+      return { text: fittedText, fit };
+    }
+
     function renderLabelBox(
       x,
       y,
@@ -374,15 +403,11 @@
       let baseline = y + (height - totalHeight) / 2;
       const markup = ['<g data-label-box="true">'];
       for (const row of rows) {
-        const measuredWidth = measureText(row.text, row.size, family);
-        const fit =
-          measuredWidth > width - 6
-            ? ` textLength="${width - 6}" lengthAdjust="spacingAndGlyphs"`
-            : '';
+        const { text, fit } = fitLabel(row.text, width - 6, row.size, family);
         markup.push(
           `<text x="${x + width / 2}" y="${baseline + row.lineHeight / 2 + row.size * 0.32}"`,
           ` text-anchor="middle" font-family="${family},serif" font-weight="400"`,
-          ` font-size="${row.size}" fill="${ink}"${fit}>${escapeXml(row.text)}</text>`,
+          ` font-size="${row.size}" fill="${ink}"${fit}>${escapeXml(text)}</text>`,
         );
         baseline += row.lineHeight + gap;
       }
@@ -415,15 +440,15 @@
         row.size--;
         metrics(row);
       }
+      for (const row of rows) {
+        Object.assign(row, fitLabel(row.text, availableHeight, row.size));
+        metrics(row);
+      }
       let cursor = -total() / 2;
       let markup = `<g data-spine-safe-area="true" data-inset-left="${insetLeft}" data-inset-right="${insetRight}" data-end-inset="${endInset}" transform="translate(${insetLeft + availableWidth / 2},${-height / 2}) rotate(-90)">`;
       for (const row of rows) {
         const baseline = cursor + row.ascent;
-        const fit =
-          row.width > availableHeight
-            ? ` textLength="${availableHeight}" lengthAdjust="spacingAndGlyphs"`
-            : '';
-        markup += `<text x="0" y="${baseline}" text-anchor="middle" font-family="Georgia,serif" font-weight="400" font-size="${row.size}" fill="black" data-ink-top="${cursor}" data-ink-bottom="${cursor + row.ascent + row.descent}"${fit}>${escapeXml(row.text)}</text>`;
+        markup += `<text x="0" y="${baseline}" text-anchor="middle" font-family="Georgia,serif" font-weight="400" font-size="${row.size}" fill="black" data-ink-top="${cursor}" data-ink-bottom="${cursor + row.ascent + row.descent}"${row.fit}>${escapeXml(row.text)}</text>`;
         cursor += row.ascent + row.descent + gap;
       }
       return markup + '</g>';
@@ -1180,7 +1205,7 @@
   }
   const api = {
     version: '1.0.0',
-    coverRevision: 'native-covers-first',
+    coverRevision: 'native-covers-first-longer-text',
     hash,
     normalizePath,
     joinPath,

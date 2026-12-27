@@ -11,7 +11,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   function loadScript(url) {
     return new Promise((resolve, reject) => {
       const script = document.createElement('script');
-      script.src = url + (url.includes('?') ? '&' : '?') + 'bss=1.0.0-covers-first';
+      script.src = url + (url.includes('?') ? '&' : '?') + 'bss=1.0.0-longer-text';
       script.onload = resolve;
       script.onerror = () => reject(Error('Could not load ' + url));
       document.head.appendChild(script);
@@ -20,7 +20,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   try {
     if (
       globalThis.Bookshelf?.version !== '1.0.0' ||
-      globalThis.Bookshelf?.coverRevision !== 'native-covers-first'
+      globalThis.Bookshelf?.coverRevision !== 'native-covers-first-longer-text'
     ) {
       await loadScript(api.pluginFile('shelf.js'));
     }
