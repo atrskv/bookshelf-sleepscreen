@@ -1204,7 +1204,7 @@
     return bytes;
   }
   const api = {
-    version: '1.0.0',
+    version: '1.1.0',
     coverRevision: 'native-covers-first-longer-text',
     hash,
     normalizePath,

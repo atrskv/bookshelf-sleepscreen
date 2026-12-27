@@ -556,7 +556,7 @@
   }
 
   const api = {
-    version: '1.0.0',
+    version: '1.1.0',
     cacheRevision: 'browser-metadata-v2',
     Device,
     BookCache,

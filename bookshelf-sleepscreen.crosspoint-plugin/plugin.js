@@ -15,7 +15,7 @@ CrossPoint.registerPlugin(async (container, api) => {
         script.remove();
         reject(Error('Loading took too long: ' + url));
       }, 15_000);
-      script.src = url + (url.includes('?') ? '&' : '?') + 'bss=1.0.0-refresh-progress';
+      script.src = url + (url.includes('?') ? '&' : '?') + 'bss=1.1.0-refresh-progress';
       script.onload = () => {
         clearTimeout(timer);
         resolve();
@@ -29,13 +29,13 @@ CrossPoint.registerPlugin(async (container, api) => {
   }
   try {
     if (
-      globalThis.Bookshelf?.version !== '1.0.0' ||
+      globalThis.Bookshelf?.version !== '1.1.0' ||
       globalThis.Bookshelf?.coverRevision !== 'native-covers-first-longer-text'
     ) {
       await loadScript(api.pluginFile('shelf.js'));
     }
     if (
-      globalThis.BookshelfLibrary?.version !== '1.0.0' ||
+      globalThis.BookshelfLibrary?.version !== '1.1.0' ||
       globalThis.BookshelfLibrary?.cacheRevision !== 'browser-metadata-v2'
     ) {
       await loadScript(api.pluginFile('library.js'));
@@ -841,7 +841,7 @@ CrossPoint.registerPlugin(async (container, api) => {
         }
       </style>
       <section class="bss">
-        <h2>Bookshelf Sleepscreen <span class="bss-version">1.0.0</span></h2>
+        <h2>Bookshelf Sleepscreen <span class="bss-version">1.1.0</span></h2>
         <p>
           The last opened book is displayed in the top-left corner. The others follow your reading
           history: opening a new book shifts the previous books back.
