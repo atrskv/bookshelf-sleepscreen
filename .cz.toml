@@ -1,0 +1,21 @@
+[tool.commitizen]
+name = "cz_customize"
+version = "1.0.0"
+version_scheme = "semver"
+tag_format = "v$version"
+bump_message = "chore(release): $new_version"
+update_changelog_on_bump = true
+version_files = [
+  "bookshelf-sleepscreen.crosspoint-plugin/manifest.json",
+  "bookshelf-sleepscreen.crosspoint-plugin/device.json",
+  "bookshelf-sleepscreen.crosspoint-plugin/plugin.js",
+  "bookshelf-sleepscreen.crosspoint-plugin/shelf.js",
+  "bookshelf-sleepscreen.crosspoint-plugin/library.js",
+]
+
+[tool.commitizen.customize]
+changelog_pattern = '^(?!chore\(release\):)\w+(?:\([^\r\n)]*\))?!?:'
+commit_parser = '^\w+(?:\((?P<scope>[^\r\n)]*)\))?!?:\s(?P<message>.+)$'
+schema_pattern = '^\w+(?:\([^\r\n)]*\))?!?:\s.+$'
+message_template = "{{ message }}"
+questions = [{ type = "input", name = "message", message = "Commit message (type: summary):" }]
