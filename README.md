@@ -21,6 +21,8 @@ Exit File Transfer and put the reader to sleep. If the shelf does not appear, se
 
 After reading another book, reopen the plugin, click Refresh library, then Save sleep screen. The sleep screen does not update automatically.
 
+EPUB metadata and covers are cached in your browser. Refresh still checks files and reading history; changed files are detected by path and size. Hold Shift while clicking Refresh library to reread the EPUBs, including replacements with the same filename and size.
+
 Before replacing `/sleep.bmp`, the plugin saves a copy as `/bookshelf-backup-TIMESTAMP.bmp`. Backups stay on the SD card until you delete them.
 
 ## Tests

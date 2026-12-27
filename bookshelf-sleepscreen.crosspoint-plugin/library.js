@@ -8,6 +8,148 @@
   const MAX_COVER_BYTES = 8 * 1024 * 1024;
   const MAX_FOLDERS = 2000;
   const MAX_BOOKS = 10_000;
+  const MAX_CACHED_BOOKS = 64;
+  const MAX_CACHE_BYTES = 32 * 1024 * 1024;
+
+  function waitFor(task, milliseconds, message, signal) {
+    return new Promise((resolve, reject) => {
+      const finish = (callback, value) => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        callback(value);
+      };
+      const onAbort = () => finish(reject, signal.reason);
+      const timer = setTimeout(() => {
+        const error = new Error(message);
+        error.name = 'TimeoutError';
+        finish(reject, error);
+      }, milliseconds);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      Promise.resolve(task).then(
+        (value) => finish(resolve, value),
+        (error) => finish(reject, error),
+      );
+    });
+  }
+
+  class BookCache {
+    constructor(storage = root.indexedDB, timeoutMs = 800) {
+      this.storage = storage;
+      this.connection = null;
+      this.timeoutMs = timeoutMs;
+      this.pendingWrite = Promise.resolve();
+    }
+
+    async open() {
+      if (!this.storage) return null;
+      if (!this.connection) {
+        let accepting = true;
+        const opening = new Promise((resolve, reject) => {
+          const request = this.storage.open('bookshelf-sleepscreen', 1);
+          request.onupgradeneeded = () => {
+            request.result.createObjectStore('books', { keyPath: 'path' });
+          };
+          request.onsuccess = () => {
+            const database = request.result;
+            if (!accepting) {
+              database.close();
+              return;
+            }
+            database.onversionchange = () => database.close();
+            resolve(database);
+          };
+          request.onerror = request.onblocked = () => reject(request.error);
+        });
+        this.connection = waitFor(opening, this.timeoutMs, 'Browser cache is unavailable.').catch(
+          () => {
+            accepting = false;
+            return null;
+          },
+        );
+      }
+      return this.connection;
+    }
+
+    async read(paths) {
+      let transaction;
+      try {
+        const database = await this.open();
+        if (!database) return [];
+        const reading = new Promise((resolve, reject) => {
+          transaction = database.transaction('books', 'readonly');
+          const store = transaction.objectStore('books');
+          const requests = paths ? paths.map((path) => store.get(path)) : [store.getAll()];
+          transaction.oncomplete = () =>
+            resolve(
+              paths
+                ? requests.map((request) => request.result).filter(Boolean)
+                : requests[0].result,
+            );
+          transaction.onabort = transaction.onerror = () => reject(transaction.error);
+        });
+        return await waitFor(reading, this.timeoutMs, 'Browser cache did not respond.');
+      } catch {
+        try {
+          transaction?.abort();
+        } catch {
+          /* Already completed. */
+        }
+        return [];
+      }
+    }
+
+    write(records) {
+      this.pendingWrite = this.pendingWrite.then(() => this.save(records));
+      return this.pendingWrite;
+    }
+
+    async save(records) {
+      let transaction;
+      try {
+        const database = await this.open();
+        if (!database) return;
+        const previous = await this.read();
+        const merged = new Map(previous.map((record) => [record.path, record]));
+        records.forEach((record) => merged.set(record.path, record));
+        const newestFirst = [...merged.values()].sort((a, b) => b.lastUsed - a.lastUsed);
+        const kept = [];
+        let bytes = 0;
+        for (const record of newestFirst) {
+          const size =
+            (record.imageBlob?.size || 0) +
+            JSON.stringify({
+              path: record.path,
+              title: record.title,
+              author: record.author,
+            }).length *
+              2;
+          if (kept.length >= MAX_CACHED_BOOKS || bytes + size > MAX_CACHE_BYTES) continue;
+          kept.push(record);
+          bytes += size;
+        }
+        const writing = new Promise((resolve, reject) => {
+          transaction = database.transaction('books', 'readwrite');
+          const store = transaction.objectStore('books');
+          const paths = new Set(kept.map((record) => record.path));
+          previous
+            .filter((record) => !paths.has(record.path))
+            .forEach((record) => store.delete(record.path));
+          records.filter((record) => paths.has(record.path)).forEach((record) => store.put(record));
+          transaction.oncomplete = resolve;
+          transaction.onabort = transaction.onerror = () => reject(transaction.error);
+        });
+        await waitFor(writing, this.timeoutMs, 'Browser cache did not respond.');
+      } catch {
+        try {
+          transaction?.abort();
+        } catch {
+          /* Already completed. */
+        }
+        // A disabled or full browser cache must not prevent refreshing the shelf.
+      }
+    }
+  }
 
   function downloadUrl(path) {
     return '/download?path=' + encodeURIComponent(Bookshelf.normalizePath(path));
@@ -320,7 +462,14 @@
     return { title, author, imageBlob };
   }
 
-  const api = { version: '1.0.0', Device, readEpub };
+  const api = {
+    version: '1.0.0',
+    cacheRevision: 'browser-metadata-v2',
+    Device,
+    BookCache,
+    readEpub,
+    waitFor,
+  };
   if (typeof module !== 'undefined' && module.exports) {
     module.exports = api;
   } else {

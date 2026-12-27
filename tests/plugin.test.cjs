@@ -6,6 +6,33 @@ const {
   openBook,
 } = require('./helpers/plugin-harness.cjs');
 
+function createEpubReader({ historyMetadata = false, count = 9 } = {}) {
+  const reader = createReaderState();
+  reader.books = Array.from({ length: count }, (_, index) => {
+    const path = `/Books/${index}.epub`;
+    const contents = new TextEncoder().encode(
+      JSON.stringify({
+        path,
+        title: `Book ${index}`,
+        author: `Writer ${index}`,
+      }),
+    );
+    reader.files.set(path, contents);
+    return { path, size: contents.length, title: `Filename ${index}`, author: '' };
+  });
+  reader.reading = {
+    currentPath: reader.books[0].path,
+    recent: reader.books.map((book, index) => ({
+      path: book.path,
+      title: historyMetadata ? `Book ${index}` : '',
+      author: historyMetadata ? `Writer ${index}` : '',
+    })),
+    available: true,
+    warnings: [],
+  };
+  return reader;
+}
+
 describe('settings interface', () => {
   it('uses English labels and exposes refresh and save as the only actions', async () => {
     const plugin = createPluginHarness();
@@ -166,6 +193,118 @@ describe('manual refresh and saving', () => {
     await nextSession.saveSleepScreen();
     assert.equal(reader.savedScreens.length, 2);
     assert.equal(reader.settings.history[0], reader.books[0].path);
+  });
+});
+
+describe('EPUB refresh caching', () => {
+  it('reuses unchanged EPUBs after reopening while still scanning files and reading history', async () => {
+    const reader = createEpubReader();
+    const first = createPluginHarness(reader);
+    await first.start();
+    await first.refreshLibrary();
+    assert.equal(reader.downloads.length, 9);
+    assert.equal(reader.metadataCache.length, 9);
+    const reads = reader.cacheReads;
+    const writes = reader.cacheWrites;
+    await first.refreshLibrary();
+    assert.equal(reader.cacheReads, reads, 'The in-memory books need no browser cache read');
+    assert.equal(reader.cacheWrites, writes, 'Unchanged books need no cache write');
+
+    const reopened = createPluginHarness(reader);
+    await reopened.start();
+    await reopened.refreshLibrary();
+    assert.equal(reader.scans, 3);
+    assert.equal(reader.downloads.length, 9, 'No EPUBs should be downloaded again');
+
+    openBook(reader, reader.books[8]);
+    await reopened.refreshLibrary();
+    assert.equal(reopened.latestPreview().currentBook, reader.books[8].path);
+    assert.equal(reader.downloads.length, 10, 'Only the newly face-out cover is missing');
+    assert.equal(reader.downloads.at(-1), reader.books[8].path);
+    assert.equal(reader.epubReads.at(-1).cover, true);
+    assert.equal(reader.savedScreens.length, 0);
+    assert.equal(reader.settingsWrites, 0);
+  });
+
+  it('downloads only the two face-out EPUBs when history already has titles and authors', async () => {
+    const reader = createEpubReader({ historyMetadata: true });
+    const plugin = createPluginHarness(reader);
+    await plugin.start();
+    await plugin.refreshLibrary();
+
+    assert.deepEqual(reader.downloads, [reader.books[0].path, reader.books[1].path]);
+    assert(reader.epubReads.every((entry) => entry.cover));
+  });
+
+  it('reloads a changed file instead of reusing metadata and cover pixels', async () => {
+    const reader = createEpubReader();
+    const first = createPluginHarness(reader);
+    await first.start();
+    await first.refreshLibrary();
+
+    const book = reader.books[0];
+    const contents = new TextEncoder().encode(
+      JSON.stringify({
+        path: book.path,
+        title: 'A replacement with a different size',
+        author: 'New writer',
+      }),
+    );
+    reader.files.set(book.path, contents);
+    book.size = contents.length;
+    const reopened = createPluginHarness(reader);
+    await reopened.start();
+    await reopened.refreshLibrary();
+
+    assert.equal(reader.downloads.length, 10);
+    const cached = reader.metadataCache.find((entry) => entry.path === book.path);
+    assert.equal(cached.title, 'A replacement with a different size');
+    assert.equal(cached.author, 'New writer');
+  });
+
+  it('downloads the original EPUB again when a cached cover cannot be decoded', async () => {
+    const reader = createEpubReader();
+    const first = createPluginHarness(reader);
+    await first.start();
+    await first.refreshLibrary();
+
+    reader.failNextImageDecode = true;
+    const reopened = createPluginHarness(reader);
+    await reopened.start();
+    await reopened.refreshLibrary();
+
+    assert.equal(reader.downloads.length, 10);
+    assert.equal(reader.downloads.at(-1), reader.books[0].path);
+    assert.equal(reader.epubReads.at(-1).cover, true);
+    assert.doesNotMatch(reopened.status.textContent, /Error:/);
+  });
+
+  it('uses updated history metadata for spines without a cached EPUB', async () => {
+    const reader = createEpubReader({ historyMetadata: true });
+    const plugin = createPluginHarness(reader);
+    await plugin.start();
+    await plugin.refreshLibrary();
+
+    reader.reading.recent[2].title = 'A corrected title';
+    reader.reading.recent[2].author = 'A corrected author';
+    await plugin.refreshLibrary();
+
+    assert.equal(reader.downloads.length, 2);
+    assert.equal(plugin.latestPreview().books[2].title, 'A corrected title');
+    assert.equal(plugin.latestPreview().books[2].author, 'A corrected author');
+  });
+
+  it('bypasses memory, browser cache and history metadata with Shift + Refresh', async () => {
+    const reader = createEpubReader({ historyMetadata: true });
+    const plugin = createPluginHarness(reader);
+    await plugin.start();
+    await plugin.refreshLibrary();
+    assert.equal(reader.downloads.length, 2);
+
+    await plugin.refreshLibrary({ shiftKey: true });
+    assert.equal(reader.downloads.length, 11);
+    assert.equal(reader.metadataCache.length, 9);
+    assert.equal(reader.settingsWrites, 0);
   });
 });
 

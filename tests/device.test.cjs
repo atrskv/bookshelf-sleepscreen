@@ -1,6 +1,111 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { Device, readEpub } = require('../bookshelf-sleepscreen.crosspoint-plugin/library.js');
+const {
+  Device,
+  BookCache,
+  readEpub,
+} = require('../bookshelf-sleepscreen.crosspoint-plugin/library.js');
+
+describe('browser book cache', () => {
+  it('continues normally when browser storage is unavailable or fails', async () => {
+    for (const storage of [
+      null,
+      {
+        open() {
+          throw new Error('Storage disabled');
+        },
+      },
+    ]) {
+      const cache = new BookCache(storage);
+      assert.deepEqual(await cache.read(), []);
+      await cache.write([]);
+    }
+  });
+
+  it('keeps recent entries within the count and byte limits without changing cover bytes', async () => {
+    const saved = new Map();
+    const cache = new BookCache(null);
+    cache.open = async () => ({
+      transaction() {
+        const transaction = {
+          objectStore: () => ({
+            delete(path) {
+              saved.delete(path);
+            },
+            put(record) {
+              saved.set(record.path, structuredClone(record));
+            },
+            getAll: () => ({ result: [...saved.values()] }),
+            get: (path) => ({ result: saved.get(path) }),
+          }),
+        };
+        queueMicrotask(() => transaction.oncomplete());
+        return transaction;
+      },
+    });
+    const records = Array.from({ length: 70 }, (_, index) => ({
+      path: `/Books/${index}.epub`,
+      size: 100,
+      title: 'Book',
+      author: 'Author',
+      lastUsed: index,
+    }));
+    const cover = new Blob(['exact original cover bytes']);
+    records[69].imageBlob = cover;
+    await cache.write(records);
+    assert.equal(saved.size, 64);
+    assert(saved.has(records[69].path));
+    assert(saved.has(records[6].path));
+    assert(!saved.has(records[5].path));
+    assert.equal(await saved.get(records[69].path).imageBlob.text(), await cover.text());
+    assert.equal((await cache.read()).length, 64);
+    assert.deepEqual(
+      (await cache.read([records[69].path])).map((record) => record.path),
+      [records[69].path],
+    );
+
+    const largeCover = new Blob([new Uint8Array(8 * 1024 * 1024)]);
+    await cache.write(
+      records
+        .slice(0, 5)
+        .map((record) => ({ ...record, lastUsed: record.lastUsed + 100, imageBlob: largeCover })),
+    );
+    assert.equal(
+      [...saved.values()].filter((record) => record.imageBlob?.size === largeCover.size).length,
+      3,
+      'Cover bytes and metadata together must stay under 32 MB',
+    );
+  });
+
+  it('stops waiting for an IndexedDB open request that never completes', async () => {
+    const request = {};
+    const cache = new BookCache({ open: () => request }, 10);
+    assert.deepEqual(await cache.read(), []);
+    let closed = false;
+    request.result = {
+      close() {
+        closed = true;
+      },
+    };
+    request.onsuccess();
+    assert(closed, 'A late connection must not stay open');
+  });
+
+  it('aborts a cache transaction that never completes', async () => {
+    let aborted = false;
+    const cache = new BookCache(null, 10);
+    cache.open = async () => ({
+      transaction: () => ({
+        objectStore: () => ({ getAll: () => ({}) }),
+        abort() {
+          aborted = true;
+        },
+      }),
+    });
+    assert.deepEqual(await cache.read(), []);
+    assert(aborted);
+  });
+});
 
 describe('EPUB metadata', () => {
   it('uses the first non-empty title and author metadata entries', async (test) => {

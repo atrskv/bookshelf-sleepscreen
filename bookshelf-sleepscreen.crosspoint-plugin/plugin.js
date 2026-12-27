@@ -11,7 +11,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   function loadScript(url) {
     return new Promise((resolve, reject) => {
       const script = document.createElement('script');
-      script.src = url + (url.includes('?') ? '&' : '?') + 'bss=1.0.0-longer-text';
+      script.src = url + (url.includes('?') ? '&' : '?') + 'bss=1.0.0-cached-library';
       script.onload = resolve;
       script.onerror = () => reject(Error('Could not load ' + url));
       document.head.appendChild(script);
@@ -24,7 +24,10 @@ CrossPoint.registerPlugin(async (container, api) => {
     ) {
       await loadScript(api.pluginFile('shelf.js'));
     }
-    if (globalThis.BookshelfLibrary?.version !== '1.0.0') {
+    if (
+      globalThis.BookshelfLibrary?.version !== '1.0.0' ||
+      globalThis.BookshelfLibrary?.cacheRevision !== 'browser-metadata-v2'
+    ) {
       await loadScript(api.pluginFile('library.js'));
     }
   } catch (error) {
@@ -34,6 +37,8 @@ CrossPoint.registerPlugin(async (container, api) => {
   const Bookshelf = globalThis.Bookshelf;
   const BookshelfLibrary = globalThis.BookshelfLibrary;
   const device = new BookshelfLibrary.Device();
+  const bookCache = new BookshelfLibrary.BookCache();
+  let cachedMetadata = new Map();
   const settingsPath = Bookshelf.joinPath(api.dir, 'config.json');
   container.innerHTML = createSettingsMarkup();
   const query = (selector) => container.querySelector(selector);
@@ -191,12 +196,17 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
   }
 
-  async function decodeImage(blob) {
+  async function decodeImage(blob, signal) {
     const url = URL.createObjectURL(blob);
     try {
       const image = new Image();
       image.src = url;
-      await image.decode();
+      await BookshelfLibrary.waitFor(
+        image.decode(),
+        15_000,
+        'The image could not be opened.',
+        signal,
+      );
       if (image.width * image.height > MAX_IMAGE_PIXELS) {
         throw Error('Image dimensions are too large.');
       }
@@ -209,6 +219,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   async function renderPreview() {
     const options = getOptions();
     const plan = Bookshelf.layout(books, options);
+    await restoreBookMetadata(plan);
     const zipReader = await loadZipReader(plan);
     for (const [index, item] of plan.items.entries()) {
       await loadBookMetadata(item.book, item.kind, index, plan.items.length, zipReader);
@@ -221,9 +232,39 @@ CrossPoint.registerPlugin(async (container, api) => {
       (warnings.length ? '\nNotes:\n' + [...new Set(warnings)].join('\n') : '');
   }
 
+  async function restoreBookMetadata(plan) {
+    for (const { book, kind } of plan.items) {
+      const cached = cachedMetadata.get(book.path);
+      if (!cached) continue;
+      if (!book.loaded) {
+        book.title = cached.title || book.title;
+        book.author = cached.author || book.author;
+        book.loaded = true;
+      }
+      if (kind === 'cover' && cached.coverLoaded && !book.coverLoaded) {
+        try {
+          if (cached.imageBlob) book.image = await decodeImage(cached.imageBlob);
+          book.coverLoaded = true;
+        } catch (error) {
+          // Read the EPUB again if a cached image can no longer be decoded.
+          cachedMetadata.delete(book.path);
+          continue;
+        }
+      }
+      cached.lastUsed = Date.now();
+      if (!book.author.trim()) warnings.push(book.path + ': No author found in EPUB metadata.');
+    }
+  }
+
+  function needsBookMetadata(book, kind) {
+    if (!/\.epub$/i.test(book.path)) return false;
+    if (book.loaded && (kind !== 'cover' || book.coverLoaded)) return false;
+    return kind === 'cover' || !book.hasHistoryMetadata;
+  }
+
   async function loadZipReader(plan) {
     let JSZip = globalThis.JSZip;
-    if (plan.items.some((x) => /\.epub$/i.test(x.book.path) && !x.book.loaded) && !JSZip) {
+    if (plan.items.some(({ book, kind }) => needsBookMetadata(book, kind)) && !JSZip) {
       try {
         await loadScript('/js/jszip.min.js');
         JSZip = globalThis.JSZip;
@@ -235,13 +276,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   }
 
   async function loadBookMetadata(book, kind, index, total, zipReader) {
-    if (
-      !/\.epub$/i.test(book.path) ||
-      (book.loaded && (kind !== 'cover' || book.coverLoaded)) ||
-      !zipReader
-    ) {
-      return;
-    }
+    if (!needsBookMetadata(book, kind) || !zipReader) return;
     status.textContent = `Reading book ${index + 1} of ${total}: ${book.title}`;
     if (book.size > MAX_EPUB_BYTES) {
       warnings.push(book.path + ': EPUB exceeds 24 MB; using its filename.');
@@ -273,6 +308,17 @@ CrossPoint.registerPlugin(async (container, api) => {
         }
         book.coverLoaded = true;
       }
+      if (book.size > 0) {
+        cachedMetadata.set(book.path, {
+          path: book.path,
+          size: book.size,
+          title: metadata.title || '',
+          author: metadata.author || '',
+          coverLoaded: kind === 'cover',
+          imageBlob: metadata.imageBlob,
+          lastUsed: Date.now(),
+        });
+      }
     } catch (error) {
       if (error.status || ['TypeError', 'TimeoutError', 'AbortError'].includes(error.name)) {
         throw error;
@@ -282,9 +328,10 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
   }
 
-  async function refreshLibrary() {
-    const previousBooks = new Map(books.map((book) => [book.path, book]));
-    const scannedLibrary = await device.scan(getOptions().root, (s) => (status.textContent = s));
+  async function refreshLibrary(forceReload = false) {
+    const root = getOptions().root;
+    const previousBooks = new Map(forceReload ? [] : books.map((book) => [book.path, book]));
+    const scannedLibrary = await device.scan(root, (text) => (status.textContent = text));
     const readingState = await device.readingHistory();
     warnings = [...settingsWarnings, ...scannedLibrary.warnings, ...readingState.warnings];
     if (!readingState.available) {
@@ -297,23 +344,56 @@ CrossPoint.registerPlugin(async (container, api) => {
     const merged = scannedLibrary.books.map((book) => {
       const cachedBook = previousBooks.get(book.path);
       const metadata = recent.get(book.path);
-      return cachedBook && cachedBook.size === book.size
-        ? cachedBook
-        : {
-            ...book,
-            title: metadata?.title || book.title,
-            author: metadata?.author || book.author,
-          };
+      const result =
+        cachedBook && cachedBook.size === book.size
+          ? { ...cachedBook }
+          : {
+              ...book,
+              title: metadata?.title || book.title,
+              author: metadata?.author || book.author,
+            };
+      result.hasHistoryMetadata =
+        !forceReload && Boolean(metadata?.title?.trim() && metadata?.author?.trim());
+      if (!result.loaded) {
+        result.title = metadata?.title || book.title;
+        result.author = metadata?.author || book.author;
+      }
+      return result;
     });
-    books = Bookshelf.orderBooks(merged, {
+    const orderedBooks = Bookshelf.orderBooks(merged, {
       recent: readingState.recent,
       currentPath: readingState.currentPath,
       previous: history,
     });
-    const seen = new Set(books.map((book) => book.path));
-    history = [...seen, ...history.filter((path) => !seen.has(path))];
-    loadedLibraryRoot = getOptions().root;
+    const seen = new Set(orderedBooks.map((book) => book.path));
+    const sizes = new Map(orderedBooks.map((book) => [book.path, book.size]));
+    const neededPaths = Bookshelf.layout(orderedBooks, getOptions())
+      .items.filter(({ book, kind }) => needsBookMetadata(book, kind))
+      .map(({ book }) => book.path);
+    const savedMetadata =
+      forceReload || !neededPaths.length
+        ? []
+        : await BookshelfLibrary.waitFor(
+            bookCache.read(neededPaths),
+            900,
+            'Browser cache is unavailable.',
+          ).catch((error) => {
+            return [];
+          });
+    cachedMetadata = new Map(
+      savedMetadata
+        .filter((record) => record.size > 0 && sizes.get(record.path) === record.size)
+        .map((record) => [record.path, record]),
+    );
+    books = orderedBooks;
     await renderPreview();
+    history = [...seen, ...history.filter((path) => !seen.has(path))];
+    loadedLibraryRoot = root;
+    if (cachedMetadata.size) {
+      void bookCache
+        .write([...cachedMetadata.values()].map((record) => ({ ...record })))
+        .catch(() => {});
+    }
     return scannedLibrary.warnings.length === 0;
   }
 
@@ -379,7 +459,8 @@ CrossPoint.registerPlugin(async (container, api) => {
       setBusy(false);
     }
   }
-  query('[data-action="scan"]').onclick = () => runAction(refreshLibrary);
+  query('[data-action="scan"]').onclick = (event) =>
+    runAction(() => refreshLibrary(Boolean(event?.shiftKey)));
   query('[data-action="apply"]').onclick = () => runAction(applyPreview);
 
   function schedulePreview() {

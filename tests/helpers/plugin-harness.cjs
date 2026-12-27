@@ -2,6 +2,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const bookshelf = require('../../bookshelf-sleepscreen.crosspoint-plugin/shelf.js');
+const library = require('../../bookshelf-sleepscreen.crosspoint-plugin/library.js');
 
 const PLUGIN_DIRECTORY = '/.crosspoint/plugins/bookshelf-sleepscreen';
 const pluginSource = fs.readFileSync(
@@ -31,6 +32,11 @@ function createReaderState() {
     files: new Map(),
     offline: false,
     scans: 0,
+    downloads: [],
+    metadataCache: [],
+    epubReads: [],
+    cacheReads: 0,
+    cacheWrites: 0,
   };
 }
 
@@ -61,8 +67,10 @@ function createDeviceStub(reader) {
     async checked(url) {
       const path = new URL(url, 'http://reader').searchParams.get('path');
       const name = path.split('/').pop();
-      if (!reader.files.has(name)) throw new Error('Missing image');
-      return new Response(reader.files.get(name));
+      reader.downloads.push(path);
+      const file = reader.files.get(path) ?? reader.files.get(name);
+      if (!file) throw new Error('Missing file');
+      return new Response(file);
     }
 
     async list() {
@@ -141,12 +149,42 @@ function createPluginHarness(reader = createReaderState()) {
           options,
           hasBackgroundImage: Boolean(options.backgroundImage),
           paths: books.map((book) => book.path),
+          books: books.map(({ path, title, author }) => ({ path, title, author })),
           currentBook: layout.items[0]?.book.path,
         });
         return layout;
       },
     },
-    BookshelfLibrary: { version: bookshelf.version, Device: createDeviceStub(reader) },
+    BookshelfLibrary: {
+      version: bookshelf.version,
+      cacheRevision: library.cacheRevision,
+      Device: createDeviceStub(reader),
+      BookCache: class {
+        async read(paths) {
+          reader.cacheReads += 1;
+          if (reader.cacheReadGate) await reader.cacheReadGate;
+          return structuredClone(
+            reader.metadataCache.filter((record) => paths.includes(record.path)),
+          );
+        }
+        async write(records) {
+          reader.cacheWrites += 1;
+          if (reader.cacheWriteGate) await reader.cacheWriteGate;
+          reader.metadataCache = structuredClone(records);
+        }
+      },
+      waitFor: library.waitFor,
+      async readEpub(buffer, zipReader, cover) {
+        const metadata = JSON.parse(new TextDecoder().decode(buffer));
+        reader.epubReads.push({ path: metadata.path, cover });
+        return {
+          title: metadata.title,
+          author: metadata.author,
+          imageBlob: cover ? new Blob(['original-cover']) : null,
+        };
+      },
+    },
+    JSZip: {},
     CrossPoint: {
       registerPlugin(callback) {
         initialize = callback;
@@ -159,7 +197,12 @@ function createPluginHarness(reader = createReaderState()) {
     Image: class {
       width = 50;
       height = 50;
-      async decode() {}
+      async decode() {
+        if (reader.failNextImageDecode) {
+          reader.failNextImageDecode = false;
+          throw new Error('Invalid cached image');
+        }
+      }
     },
     btoa,
     setTimeout(callback, delay) {
@@ -190,7 +233,7 @@ function createPluginHarness(reader = createReaderState()) {
     container,
     timers,
     start: () => initialize(container, api),
-    refreshLibrary: () => actions.scan.onclick(),
+    refreshLibrary: (options) => actions.scan.onclick(options),
     saveSleepScreen: () => actions.apply.onclick(),
     latestPreview: () => renders.at(-1),
     setCustomBackground(enabled) {
