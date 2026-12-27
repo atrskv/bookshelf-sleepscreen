@@ -19,6 +19,6 @@ Restart the reader, open File Transfer and visit its web interface. Open Plugins
 
 Exit File Transfer and put the reader to sleep. If needed, select Settings → Display → Sleep Screen → Custom.
 
-After reading another book, reopen the plugin and save again. The sleep screen does not update automatically.
+After reading another book, reopen the plugin, click Refresh library, then Save sleep screen. The sleep screen does not update automatically.
 
 Before replacing `/sleep.bmp`, the plugin saves a copy as `/bookshelf-backup-TIMESTAMP.bmp`. Backups stay on the SD card until you delete them.

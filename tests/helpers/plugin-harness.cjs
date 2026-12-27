@@ -30,6 +30,7 @@ function createReaderState() {
     savedScreens: [],
     files: new Map(),
     offline: false,
+    scans: 0,
   };
 }
 
@@ -69,6 +70,7 @@ function createDeviceStub(reader) {
     }
 
     async scan() {
+      reader.scans += 1;
       if (reader.offline) throw new Error('Offline');
       return { books: reader.books.map((book) => ({ ...book })), warnings: [] };
     }

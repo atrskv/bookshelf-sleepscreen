@@ -399,7 +399,8 @@ CrossPoint.registerPlugin(async (container, api) => {
   getField('backgroundUpload').onchange = () => runAction(handleBackgroundUpload);
   await runAction(async () => {
     await restoreSettings();
-    await refreshLibrary();
+    status.textContent = '';
+    if (settingsWarnings.length) status.textContent += '\nNotes:\n' + settingsWarnings.join('\n');
   });
 
   async function handleBackgroundUpload() {

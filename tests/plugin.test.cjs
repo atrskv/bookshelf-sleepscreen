@@ -57,11 +57,13 @@ describe('settings interface', () => {
 });
 
 describe('manual refresh and saving', () => {
-  it('reads the library on opening without writing anything to the reader', async () => {
+  it('loads settings on opening without scanning the library or downloading EPUBs', async () => {
     const plugin = createPluginHarness();
     await plugin.start();
 
-    assert.equal(plugin.latestPreview().currentBook, plugin.reader.books[2].path);
+    assert.equal(plugin.reader.scans, 0);
+    assert.equal(plugin.renders.length, 0);
+    assert.equal(plugin.status.textContent, '');
     assert.equal(plugin.reader.settingsWrites, 0);
     assert.equal(plugin.reader.savedScreens.length, 0);
     assert.equal(plugin.timers.length, 0);
@@ -70,6 +72,7 @@ describe('manual refresh and saving', () => {
   it('refreshes only the preview, then saves the image and settings together on demand', async () => {
     const plugin = createPluginHarness();
     await plugin.start();
+    await plugin.refreshLibrary();
     await plugin.refreshLibrary();
 
     assert.equal(plugin.reader.settings, undefined);
@@ -107,6 +110,7 @@ describe('manual refresh and saving', () => {
     };
     const plugin = createPluginHarness(reader);
     await plugin.start();
+    await plugin.refreshLibrary();
 
     assert.equal(reader.savedScreens.length, 0);
     assert.equal(reader.settingsWrites, 0);
@@ -124,6 +128,7 @@ describe('manual refresh and saving', () => {
   it('keeps the saved image and settings when a refresh fails offline', async () => {
     const plugin = createPluginHarness();
     await plugin.start();
+    await plugin.refreshLibrary();
     await plugin.saveSleepScreen();
     const previousWrites = plugin.reader.settingsWrites;
 
@@ -139,12 +144,14 @@ describe('manual refresh and saving', () => {
     const reader = createReaderState();
     const firstSession = createPluginHarness(reader);
     await firstSession.start();
+    await firstSession.refreshLibrary();
     await firstSession.saveSleepScreen();
     const previousWrites = reader.settingsWrites;
 
     openBook(reader, reader.books[0]);
     const nextSession = createPluginHarness(reader);
     await nextSession.start();
+    await nextSession.refreshLibrary();
 
     assert.equal(nextSession.latestPreview().currentBook, reader.books[0].path);
     assert.deepEqual(nextSession.latestPreview().paths, [
@@ -166,6 +173,7 @@ describe('custom background', () => {
   it('updates the live preview from sliders without saving to the reader', async () => {
     const plugin = createPluginHarness();
     await plugin.start();
+    await plugin.refreshLibrary();
     plugin.setCustomBackground(true);
     await plugin.chooseBackground();
     await plugin.saveSleepScreen();
@@ -199,6 +207,7 @@ describe('custom background', () => {
   it('rejects saving an enabled background without an image', async () => {
     const plugin = createPluginHarness();
     await plugin.start();
+    await plugin.refreshLibrary();
     plugin.setCustomBackground(true);
     await plugin.saveSleepScreen();
 
@@ -211,6 +220,7 @@ describe('custom background', () => {
     const reader = createReaderState();
     const firstSession = createPluginHarness(reader);
     await firstSession.start();
+    await firstSession.refreshLibrary();
     firstSession.setCustomBackground(true);
     await firstSession.chooseBackground();
 
@@ -227,6 +237,7 @@ describe('custom background', () => {
 
     const nextSession = createPluginHarness(reader);
     await nextSession.start();
+    await nextSession.refreshLibrary();
     assert(nextSession.fields.customBackground.checked);
     assert(nextSession.latestPreview().hasBackgroundImage);
     assert.equal(nextSession.fields.backgroundBrightness.value, '42');
