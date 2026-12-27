@@ -4,6 +4,19 @@ A bookshelf sleep screen for CrossPoint 2.0. Shows up to nine books with covers,
 
 The last opened book sits face-out at the top left. The next book in the shelf order sits at the bottom right. The upper spines fill next, followed by the left stack from bottom to top. The ninth book leans against the bottom-right cover. Missing books leave empty spaces.
 
+## Showcase
+
+<p>
+  <img src="attachments/bookshelf-on-device.png" alt="Bookshelf sleep screen on an Xteink X3" width="400">
+</p>
+
+The same shelf with two different backgrounds. Upload your own image under **Custom background**, then adjust **Brightness** and **Contrast** to suit it.
+
+<p>
+  <img src="attachments/bookshelf-damask.png" alt="Bookshelf sleep screen with a light damask background" width="300">
+  <img src="attachments/bookshelf-floral.png" alt="Bookshelf sleep screen with a dark floral background" width="300">
+</p>
+
 ## Install
 
 1. Copy the contents of `bookshelf-sleepscreen.crosspoint-plugin` to `/.crosspoint/plugins/bookshelf-sleepscreen/` on the SD card. Keep `config.json` and `background-*.jpg` when updating.
