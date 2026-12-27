@@ -1,0 +1,176 @@
+const { describe, it } = require('node:test');
+const assert = require('node:assert/strict');
+const { Device } = require('../bookshelf-sleepscreen.crosspoint-plugin/library.js');
+
+describe('reading history', () => {
+  it('reading history reads only recent/state, keeps firmware MRU order and reads last opened path', async () => {
+    const visited = [];
+    const files = {
+      '/.crosspoint/recent.json': {
+        books: [
+          { path: '/Books/c.epub', title: 'C', author: 'Автор' },
+          { path: '/Books/a.epub', title: 'A' },
+        ],
+      },
+      '/.crosspoint/state.json': { openEpubPath: '/Books/c.epub' },
+    };
+    const device = new Device(async (url, opts) => {
+      assert.equal(opts.cache, 'no-store');
+      const path = new URL(url, 'http://reader').searchParams.get('path');
+      visited.push(path);
+      return Response.json(files[path]);
+    });
+    const result = await device.readingHistory();
+    assert.equal(result.available, true);
+    assert.equal(result.currentPath, '/Books/c.epub');
+    assert.deepEqual(
+      result.recent.map((b) => b.path),
+      ['/Books/c.epub', '/Books/a.epub'],
+    );
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(visited.sort(), Object.keys(files).sort());
+  });
+
+  it('unreadable history is reported; valid state still identifies the last book', async () => {
+    const device = new Device(async (url) =>
+      url.includes('recent.json')
+        ? new Response('', { status: 403 })
+        : Response.json({ openEpubPath: '/Books/a.epub' }),
+    );
+    const result = await device.readingHistory();
+    assert.equal(result.currentPath, '/Books/a.epub');
+    assert.equal(result.available, true);
+    assert.equal(result.warnings.length, 1);
+    const missing = await new Device(
+      async () => new Response('', { status: 404 }),
+    ).readingHistory();
+    assert.equal(missing.available, false);
+    assert.deepEqual(missing.recent, []);
+  });
+
+  it('malformed reading history and unsafe paths are not treated as actual books', async () => {
+    const bad = await new Device(async (url) =>
+      Response.json(
+        url.includes('recent.json') ? { books: { bad: true } } : { openEpubPath: '/../bad.epub' },
+      ),
+    ).readingHistory();
+    assert.equal(bad.available, false);
+    assert.deepEqual(bad.recent, []);
+    assert.ok(bad.warnings.length >= 2);
+    const hostile = await new Device(async (url) =>
+      Response.json(
+        url.includes('recent.json')
+          ? { books: [{ path: '/../bad' }, null, { path: '/valid.epub' }] }
+          : {},
+      ),
+    ).readingHistory();
+    assert.deepEqual(
+      hostile.recent.map((b) => b.path),
+      ['/valid.epub'],
+    );
+  });
+});
+
+describe('saved image comparison', () => {
+  it('existing sleep image comparison detects changes and missing files', async () => {
+    const blob = new Blob([new Uint8Array([1, 2, 3])]);
+    assert.equal(
+      await new Device(async () => new Response(new Uint8Array([1, 2, 3]))).matchesImage(blob),
+      true,
+    );
+    assert.equal(
+      await new Device(async () => new Response(new Uint8Array([3, 2, 1]))).matchesImage(blob),
+      false,
+    );
+    assert.equal(
+      await new Device(async () => new Response('', { status: 404 })).matchesImage(blob),
+      false,
+    );
+    await assert.rejects(
+      new Device(async () => new Response('', { status: 500 })).matchesImage(blob),
+    );
+  });
+});
+
+describe('library scanning', () => {
+  it('scan uses firmware array contract, recurses and excludes system folders', async () => {
+    const data = {
+      '/': [
+        { name: 'Books', isDirectory: true },
+        { name: '.crosspoint', isDirectory: true },
+        { name: 'plugins', isDirectory: true },
+      ],
+      '/Books': [
+        { name: 'А.epub', size: 120, isDirectory: false },
+        { name: 'Sub', isDirectory: true },
+        { name: 'cover.jpg', isDirectory: false },
+      ],
+      '/Books/Sub': [{ name: 'b.txt', size: 3, isDirectory: false }],
+    };
+    const device = new Device(async (url) =>
+      Response.json(data[new URL(url, 'http://reader').searchParams.get('path')]),
+    );
+    const result = await device.scan('/');
+    assert.deepEqual(
+      result.books.map((b) => b.path),
+      ['/Books/А.epub', '/Books/Sub/b.txt'],
+    );
+  });
+
+  it('scan exposes inaccessible subfolders and fails on inaccessible root', async () => {
+    const device = new Device(async (url) =>
+      url.includes('%2FSub')
+        ? new Response('', { status: 500 })
+        : Response.json([{ name: 'Sub', isDirectory: true }]),
+    );
+    assert.equal((await device.scan('/')).warnings.length, 1);
+    await assert.rejects(new Device(async () => new Response('', { status: 503 })).scan('/'));
+  });
+});
+
+describe('saving and backups', () => {
+  it('apply verifies a backup before replacing sleep.bmp and posts only sleepScreen', async () => {
+    const old = new Uint8Array([1, 2, 3]);
+    const fresh = new Uint8Array([4, 5, 6]);
+    const files = new Map([['sleep.bmp', old]]);
+    const writes = [];
+    const device = new Device(async (url, options) => {
+      const u = new URL(url, 'http://reader');
+      if (u.pathname === '/api/files')
+        return Response.json([{ name: 'sleep.bmp', isDirectory: false }]);
+      if (u.pathname === '/download')
+        return new Response(files.get(u.searchParams.get('path').slice(1)));
+      if (u.pathname === '/upload') {
+        const file = options.body.get('file');
+        writes.push(file.name);
+        files.set(file.name, new Uint8Array(await file.arrayBuffer()));
+        return new Response('ok');
+      }
+      if (options.method === 'POST') {
+        assert.deepEqual(JSON.parse(options.body), { sleepScreen: 2 });
+        return new Response('Applied 1 setting(s)');
+      }
+      return Response.json([{ key: 'sleepScreen', value: 2 }]);
+    });
+    const result = await device.apply(new Blob([fresh]));
+    assert.match(writes[0], /^bookshelf-backup-/);
+    assert.equal(writes[1], 'sleep.bmp');
+    assert.deepEqual(files.get(result.backup), old);
+    assert.deepEqual(files.get('sleep.bmp'), fresh);
+    assert.equal(result.manual, false);
+  });
+
+  it('backup failure never overwrites sleep.bmp', async () => {
+    const uploads = [];
+    const device = new Device(async (url, options) => {
+      if (url.startsWith('/api/files')) return Response.json([{ name: 'sleep.bmp' }]);
+      if (url.startsWith('/download')) return new Response('old');
+      uploads.push(options.body.get('file').name);
+      return new Response('', { status: 500 });
+    });
+    await assert.rejects(device.apply(new Blob(['new'])));
+    assert.equal(uploads.length, 1);
+    assert.match(uploads[0], /^bookshelf-backup-/);
+    assert(!uploads.includes('sleep.bmp'), 'A failed backup must stop before replacing the image');
+  });
+});
