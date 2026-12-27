@@ -77,10 +77,17 @@ function createDeviceStub(reader) {
       return [];
     }
 
-    async scan() {
+    async scan(path, progress, { signal } = {}) {
       reader.scans += 1;
       if (reader.offline) throw new Error('Offline');
+      progress({ folders: 1, books: reader.books.length });
+      if (reader.scanGate)
+        await library.waitFor(reader.scanGate, 20_000, 'Scan timed out.', signal);
       return { books: reader.books.map((book) => ({ ...book })), warnings: [] };
+    }
+
+    downloadBook(path, options) {
+      return library.Device.prototype.downloadBook.call(this, path, options);
     }
 
     async readingHistory() {
@@ -106,8 +113,48 @@ function createPluginHarness(reader = createReaderState()) {
     backgroundContrast: { value: '100' },
     backgroundUpload: { files: [], value: '' },
   };
-  const actions = { scan: {}, apply: {} };
+  const actions = { scan: {}, apply: {}, cancel: { hidden: true } };
   const status = {};
+  const progressEvents = [];
+  const progressValues = [];
+  const progressDetails = [];
+  const progress = {
+    panel: { hidden: true },
+    label: {
+      set textContent(value) {
+        progressEvents.push(value);
+        this.value = value;
+      },
+      get textContent() {
+        return this.value;
+      },
+    },
+    detail: {
+      set textContent(value) {
+        progressDetails.push(value);
+        this.value = value;
+      },
+      get textContent() {
+        return this.value;
+      },
+    },
+    bar: {
+      currentValue: 0,
+      set value(value) {
+        progressValues.push(value);
+        this.currentValue = value;
+      },
+      get value() {
+        return this.currentValue;
+      },
+      removeAttribute() {
+        this.currentValue = null;
+      },
+    },
+    events: progressEvents,
+    values: progressValues,
+    details: progressDetails,
+  };
   const adjustments = { hidden: true };
   const timers = [];
   const renders = [];
@@ -122,6 +169,10 @@ function createPluginHarness(reader = createReaderState()) {
     ['canvas', canvas],
     ['.bss-status', status],
     ['.bss-adjustments', adjustments],
+    ['.bss-progress', progress.panel],
+    ['.bss-progress progress', progress.bar],
+    ['.bss-progress-label', progress.label],
+    ['.bss-progress-detail', progress.detail],
     ...Object.entries(fields).map(([name, element]) => [`[data-k="${name}"]`, element]),
     ...Object.entries(actions).map(([name, element]) => [`[data-action="${name}"]`, element]),
   ]);
@@ -144,6 +195,7 @@ function createPluginHarness(reader = createReaderState()) {
         image: { width: 10, height: 10 },
       }),
       async render(canvas, books, options) {
+        if (reader.renderGate) await reader.renderGate;
         const layout = bookshelf.layout(books, options);
         renders.push({
           options,
@@ -194,6 +246,7 @@ function createPluginHarness(reader = createReaderState()) {
     TextEncoder,
     Blob,
     URL,
+    AbortController,
     Image: class {
       width = 50;
       height = 50;
@@ -228,12 +281,15 @@ function createPluginHarness(reader = createReaderState()) {
     reader,
     fields,
     status,
+    progress,
+    actions,
     adjustments,
     renders,
     container,
     timers,
     start: () => initialize(container, api),
     refreshLibrary: (options) => actions.scan.onclick(options),
+    cancelRefresh: () => actions.cancel.onclick(),
     saveSleepScreen: () => actions.apply.onclick(),
     latestPreview: () => renders.at(-1),
     setCustomBackground(enabled) {

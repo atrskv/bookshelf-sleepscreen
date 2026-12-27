@@ -11,9 +11,19 @@ CrossPoint.registerPlugin(async (container, api) => {
   function loadScript(url) {
     return new Promise((resolve, reject) => {
       const script = document.createElement('script');
-      script.src = url + (url.includes('?') ? '&' : '?') + 'bss=1.0.0-cached-library';
-      script.onload = resolve;
-      script.onerror = () => reject(Error('Could not load ' + url));
+      const timer = setTimeout(() => {
+        script.remove();
+        reject(Error('Loading took too long: ' + url));
+      }, 15_000);
+      script.src = url + (url.includes('?') ? '&' : '?') + 'bss=1.0.0-refresh-progress';
+      script.onload = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      script.onerror = () => {
+        clearTimeout(timer);
+        reject(Error('Could not load ' + url));
+      };
       document.head.appendChild(script);
     });
   }
@@ -45,6 +55,12 @@ CrossPoint.registerPlugin(async (container, api) => {
   const getField = (name) => query(`[data-k="${name}"]`);
   const status = query('.bss-status');
   const canvas = query('canvas');
+  const progressPanel = query('.bss-progress');
+  const progressBar = query('.bss-progress progress');
+  const progressLabel = query('.bss-progress-label');
+  const progressDetail = query('.bss-progress-detail');
+  const cancelButton = query('[data-action="cancel"]');
+  let refreshController = null;
   let books = [];
   let history = [];
   let hasBooks = false;
@@ -59,6 +75,18 @@ CrossPoint.registerPlugin(async (container, api) => {
   let savedBackgroundName = '';
   let pendingBackground = null;
   let pendingBackgroundName = '';
+
+  function showProgress(label, value = null, detail = '') {
+    progressPanel.hidden = false;
+    progressLabel.textContent = label;
+    progressDetail.textContent = detail;
+    if (value === null) progressBar.removeAttribute('value');
+    else progressBar.value = Math.max(0, Math.min(100, value));
+  }
+
+  function megabytes(bytes) {
+    return (bytes / 1024 / 1024).toFixed(1) + ' MB';
+  }
 
   function getOptions() {
     return {
@@ -82,6 +110,10 @@ CrossPoint.registerPlugin(async (container, api) => {
 
   function setBusy(busy) {
     isBusy = busy;
+    if (busy) {
+      progressPanel.hidden = true;
+      status.textContent = '';
+    }
     container.querySelectorAll('button,input').forEach((control) => (control.disabled = busy));
     if (!busy) {
       query('[data-action="apply"]').disabled = !hasBooks;
@@ -216,24 +248,58 @@ CrossPoint.registerPlugin(async (container, api) => {
     }
   }
 
-  async function renderPreview() {
+  async function renderPreview(nextBooks = books, signal) {
     const options = getOptions();
-    const plan = Bookshelf.layout(books, options);
-    await restoreBookMetadata(plan);
-    const zipReader = await loadZipReader(plan);
-    for (const [index, item] of plan.items.entries()) {
-      await loadBookMetadata(item.book, item.kind, index, plan.items.length, zipReader);
+    const plan = Bookshelf.layout(nextBooks, options);
+    await restoreBookMetadata(plan, signal);
+    const pending = plan.items.filter(({ book, kind }) => needsBookMetadata(book, kind));
+    const zipReader = await loadZipReader(plan, signal);
+    const totalBytes = pending.reduce((total, { book }) => total + book.size, 0);
+    const knownTotal = pending.every(({ book }) => book.size > 0);
+    let completedBytes = 0;
+    const started = Date.now();
+    for (const [index, item] of pending.entries()) {
+      const onProgress = (received, total) => {
+        if (!signal) return;
+        const downloaded = completedBytes + received;
+        const elapsed = (Date.now() - started) / 1000;
+        const remaining =
+          knownTotal && downloaded > 0 && elapsed >= 2
+            ? ` · ~${Math.ceil(Math.max(0, totalBytes - downloaded) / (downloaded / elapsed))} s left`
+            : '';
+        showProgress(
+          `Loading books · ${index + 1}/${pending.length}`,
+          knownTotal && totalBytes ? (downloaded / totalBytes) * 100 : null,
+          `${item.book.title} · ${megabytes(received)}${total ? ' / ' + megabytes(total) : ''}${remaining}`,
+        );
+      };
+      onProgress(0, item.book.size);
+      await loadBookMetadata(item.book, item.kind, zipReader, { signal, onProgress });
+      completedBytes += item.book.size;
     }
-    await Bookshelf.render(canvas, books, options);
+    status.textContent = 'Rendering preview…';
+    if (signal) showProgress('Drawing preview');
+    try {
+      await BookshelfLibrary.waitFor(
+        Bookshelf.render(canvas, nextBooks, options),
+        20_000,
+        'Drawing the preview took too long. Try Refresh library again.',
+        signal,
+      );
+    } catch (error) {
+      canvas._bookshelfRenderToken = (canvas._bookshelfRenderToken || 0) + 1;
+      throw error;
+    }
+    books = nextBooks;
     hasBooks = books.length > 0;
     status.textContent =
-      `Books: ${books.length}. Showing ${plan.items.length}.` +
-      (books.length ? '\nTop-left: ' + books[0].title : '') +
+      `${books.length} books · ${plan.items.length} on shelf` +
       (warnings.length ? '\nNotes:\n' + [...new Set(warnings)].join('\n') : '');
   }
 
-  async function restoreBookMetadata(plan) {
+  async function restoreBookMetadata(plan, signal) {
     for (const { book, kind } of plan.items) {
+      signal?.throwIfAborted();
       const cached = cachedMetadata.get(book.path);
       if (!cached) continue;
       if (!book.loaded) {
@@ -243,9 +309,10 @@ CrossPoint.registerPlugin(async (container, api) => {
       }
       if (kind === 'cover' && cached.coverLoaded && !book.coverLoaded) {
         try {
-          if (cached.imageBlob) book.image = await decodeImage(cached.imageBlob);
+          if (cached.imageBlob) book.image = await decodeImage(cached.imageBlob, signal);
           book.coverLoaded = true;
         } catch (error) {
+          if (signal?.aborted) throw error;
           // Read the EPUB again if a cached image can no longer be decoded.
           cachedMetadata.delete(book.path);
           continue;
@@ -262,39 +329,46 @@ CrossPoint.registerPlugin(async (container, api) => {
     return kind === 'cover' || !book.hasHistoryMetadata;
   }
 
-  async function loadZipReader(plan) {
+  async function loadZipReader(plan, signal) {
     let JSZip = globalThis.JSZip;
     if (plan.items.some(({ book, kind }) => needsBookMetadata(book, kind)) && !JSZip) {
       try {
-        await loadScript('/js/jszip.min.js');
+        if (signal) showProgress('Preparing books');
+        await BookshelfLibrary.waitFor(
+          loadScript('/js/jszip.min.js'),
+          15_000,
+          'The EPUB reader could not be loaded.',
+          signal,
+        );
         JSZip = globalThis.JSZip;
       } catch (error) {
+        if (signal?.aborted) throw error;
         warnings.push('EPUB metadata is unavailable; filenames are shown instead.');
       }
     }
     return JSZip;
   }
 
-  async function loadBookMetadata(book, kind, index, total, zipReader) {
+  async function loadBookMetadata(book, kind, zipReader, { signal, onProgress }) {
     if (!needsBookMetadata(book, kind) || !zipReader) return;
-    status.textContent = `Reading book ${index + 1} of ${total}: ${book.title}`;
     if (book.size > MAX_EPUB_BYTES) {
       warnings.push(book.path + ': EPUB exceeds 24 MB; using its filename.');
       book.loaded = book.coverLoaded = true;
       return;
     }
     try {
-      const response = await device.checked('/download?path=' + encodeURIComponent(book.path), {
-        cache: 'no-store',
+      const blob = await device.downloadBook(book.path, {
+        maximumBytes: MAX_EPUB_BYTES,
+        expectedBytes: book.size,
+        onProgress,
+        signal,
       });
-      const blob = await response.blob();
-      if (blob.size > MAX_EPUB_BYTES) {
-        throw Error('EPUB exceeds 24 MB.');
-      }
-      const metadata = await BookshelfLibrary.readEpub(
-        await blob.arrayBuffer(),
-        zipReader,
-        kind === 'cover',
+      if (signal) showProgress('Reading book', null, book.title);
+      const metadata = await BookshelfLibrary.waitFor(
+        BookshelfLibrary.readEpub(await blob.arrayBuffer(), zipReader, kind === 'cover'),
+        15_000,
+        'The EPUB could not be read: ' + book.title,
+        signal,
       );
       book.title = metadata.title || book.title;
       book.author = metadata.author || book.author;
@@ -304,7 +378,7 @@ CrossPoint.registerPlugin(async (container, api) => {
       book.loaded = true;
       if (kind === 'cover') {
         if (metadata.imageBlob) {
-          book.image = await decodeImage(metadata.imageBlob);
+          book.image = await decodeImage(metadata.imageBlob, signal);
         }
         book.coverLoaded = true;
       }
@@ -320,7 +394,11 @@ CrossPoint.registerPlugin(async (container, api) => {
         });
       }
     } catch (error) {
-      if (error.status || ['TypeError', 'TimeoutError', 'AbortError'].includes(error.name)) {
+      if (
+        signal?.aborted ||
+        error.status ||
+        ['TypeError', 'TimeoutError', 'AbortError', 'NetworkError'].includes(error.name)
+      ) {
         throw error;
       }
       book.loaded = book.coverLoaded = true;
@@ -329,17 +407,47 @@ CrossPoint.registerPlugin(async (container, api) => {
   }
 
   async function refreshLibrary(forceReload = false) {
+    const controller = new AbortController();
+    refreshController = controller;
+    cancelButton.hidden = false;
+    cancelButton.disabled = false;
+    const started = Date.now();
+    try {
+      await loadLibrary(forceReload, controller.signal);
+      showProgress(`Ready · ${((Date.now() - started) / 1000).toFixed(1)} s`, 100);
+    } catch (error) {
+      showProgress(controller.signal.aborted ? 'Cancelled' : 'Refresh failed');
+      progressBar.value = 0;
+      throw error;
+    } finally {
+      refreshController = null;
+      cancelButton.hidden = true;
+      controller.abort();
+    }
+  }
+
+  async function loadLibrary(forceReload, signal) {
     const root = getOptions().root;
     const previousBooks = new Map(forceReload ? [] : books.map((book) => [book.path, book]));
-    const scannedLibrary = await device.scan(root, (text) => (status.textContent = text));
-    const readingState = await device.readingHistory();
+    showProgress('Finding books');
+    const scannedLibrary = await device.scan(
+      root,
+      ({ folders, books }) => {
+        showProgress('Finding books', null, `${folders} folders · ${books} books`);
+      },
+      { signal },
+    );
+    signal.throwIfAborted();
+    showProgress('Reading history');
+    const readingState = await device.readingHistory({ signal });
+    signal.throwIfAborted();
     warnings = [...settingsWarnings, ...scannedLibrary.warnings, ...readingState.warnings];
     if (!readingState.available) {
       warnings.push(
         'Reading history is unavailable. Using the saved order, followed by the remaining books.',
       );
     }
-    await includeLastOpenedBook(scannedLibrary, readingState);
+    await includeLastOpenedBook(scannedLibrary, readingState, signal);
     const recent = new Map(readingState.recent.map((book) => [book.path, book]));
     const merged = scannedLibrary.books.map((book) => {
       const cachedBook = previousBooks.get(book.path);
@@ -370,6 +478,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     const neededPaths = Bookshelf.layout(orderedBooks, getOptions())
       .items.filter(({ book, kind }) => needsBookMetadata(book, kind))
       .map(({ book }) => book.path);
+    showProgress('Preparing books');
     const savedMetadata =
       forceReload || !neededPaths.length
         ? []
@@ -377,7 +486,9 @@ CrossPoint.registerPlugin(async (container, api) => {
             bookCache.read(neededPaths),
             900,
             'Browser cache is unavailable.',
+            signal,
           ).catch((error) => {
+            if (signal.aborted) throw error;
             return [];
           });
     cachedMetadata = new Map(
@@ -385,8 +496,7 @@ CrossPoint.registerPlugin(async (container, api) => {
         .filter((record) => record.size > 0 && sizes.get(record.path) === record.size)
         .map((record) => [record.path, record]),
     );
-    books = orderedBooks;
-    await renderPreview();
+    await renderPreview(orderedBooks, signal);
     history = [...seen, ...history.filter((path) => !seen.has(path))];
     loadedLibraryRoot = root;
     if (cachedMetadata.size) {
@@ -397,7 +507,7 @@ CrossPoint.registerPlugin(async (container, api) => {
     return scannedLibrary.warnings.length === 0;
   }
 
-  async function includeLastOpenedBook(scannedLibrary, readingState) {
+  async function includeLastOpenedBook(scannedLibrary, readingState, signal) {
     if (
       !readingState.currentPath ||
       scannedLibrary.books.some((book) => book.path === readingState.currentPath)
@@ -408,9 +518,9 @@ CrossPoint.registerPlugin(async (container, api) => {
     const filename = currentPath.slice(separatorIndex + 1);
     if (/\.(epub|txt|md|xtc|xtch)$/i.test(filename)) {
       try {
-        const entry = (await device.list(currentPath.slice(0, separatorIndex) || '/')).find(
-          (e) => e.name === filename && !e.isDirectory,
-        );
+        const entry = (
+          await device.list(currentPath.slice(0, separatorIndex) || '/', { signal })
+        ).find((e) => e.name === filename && !e.isDirectory);
         if (entry) {
           scannedLibrary.books.push({
             path: currentPath,
@@ -420,6 +530,7 @@ CrossPoint.registerPlugin(async (container, api) => {
           });
         }
       } catch (error) {
+        if (signal?.aborted) throw error;
         warnings.push('The last opened book is unavailable: ' + currentPath);
       }
     }
@@ -454,7 +565,8 @@ CrossPoint.registerPlugin(async (container, api) => {
     try {
       await action();
     } catch (error) {
-      status.textContent = 'Error: ' + error.message;
+      status.textContent =
+        error.name === 'AbortError' ? 'Refresh cancelled.' : 'Error: ' + error.message;
     } finally {
       setBusy(false);
     }
@@ -462,6 +574,7 @@ CrossPoint.registerPlugin(async (container, api) => {
   query('[data-action="scan"]').onclick = (event) =>
     runAction(() => refreshLibrary(Boolean(event?.shiftKey)));
   query('[data-action="apply"]').onclick = () => runAction(applyPreview);
+  cancelButton.onclick = () => refreshController?.abort();
 
   function schedulePreview() {
     clearTimeout(previewTimerId);
@@ -615,6 +728,36 @@ CrossPoint.registerPlugin(async (container, api) => {
           opacity: 0.45;
           cursor: default;
         }
+        .bss .bss-progress {
+          display: grid;
+          gap: 8px;
+          width: 100%;
+          margin-top: 16px;
+        }
+        .bss .bss-progress-heading {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 12px;
+        }
+        .bss .bss-progress progress {
+          display: block;
+          width: 100%;
+          height: 10px;
+        }
+        .bss .bss-progress-detail {
+          overflow-wrap: anywhere;
+          font-size: 13px;
+          opacity: 0.8;
+        }
+        .bss [data-action='cancel'] {
+          min-height: 32px;
+          padding: 3px 10px;
+          font-size: 13px;
+        }
+        .bss [hidden] {
+          display: none;
+        }
         .bss canvas {
           display: block;
           width: 100%;
@@ -709,10 +852,14 @@ CrossPoint.registerPlugin(async (container, api) => {
             <label>Book folder<input data-k="root" value="/" placeholder="/Books" /></label>
             <div class="bss-action">
               <button data-action="scan">Refresh library</button>
-              <small
-                >Reads your books and updates the preview. It does not replace your saved sleep
-                screen.</small
-              >
+            </div>
+            <div class="bss-progress" hidden>
+              <div class="bss-progress-heading">
+                <span class="bss-progress-label" role="status" aria-live="polite"></span>
+                <button data-action="cancel" type="button" hidden>Cancel</button>
+              </div>
+              <progress max="100" aria-label="Library refresh progress"></progress>
+              <div class="bss-progress-detail"></div>
             </div>
             <fieldset>
               <legend>2. Background</legend>

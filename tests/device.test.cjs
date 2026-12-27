@@ -107,6 +107,106 @@ describe('browser book cache', () => {
   });
 });
 
+describe('EPUB download progress and cancellation', () => {
+  it('reports real received bytes and returns the complete original file', async () => {
+    const progress = [];
+    const device = new Device(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(new Uint8Array([1, 2]));
+              controller.enqueue(new Uint8Array([3, 4, 5]));
+              controller.close();
+            },
+          }),
+          { headers: { 'Content-Length': '5' } },
+        ),
+    );
+    const blob = await device.downloadBook('/book.epub', {
+      maximumBytes: 100,
+      onProgress: (received, total) => progress.push([received, total]),
+    });
+    assert.deepEqual(progress, [
+      [0, 5],
+      [2, 5],
+      [5, 5],
+    ]);
+    assert.deepEqual([...new Uint8Array(await blob.arrayBuffer())], [1, 2, 3, 4, 5]);
+  });
+
+  it('cancels a stalled stream without waiting for its next chunk', async () => {
+    let cancelled = false;
+    const controller = new AbortController();
+    const device = new Device(
+      async () =>
+        new Response(
+          new ReadableStream({
+            start(stream) {
+              stream.enqueue(new Uint8Array([1]));
+            },
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+    );
+    await assert.rejects(
+      device.downloadBook('/book.epub', {
+        maximumBytes: 100,
+        signal: controller.signal,
+        onProgress(received) {
+          if (received) controller.abort();
+        },
+      }),
+      { name: 'AbortError' },
+    );
+    assert(cancelled);
+  });
+
+  it('times out a silent download and closes its stream', async (test) => {
+    test.mock.timers.enable({ apis: ['setTimeout'] });
+    let cancelled = false;
+    let started;
+    const reading = new Promise((resolve) => {
+      started = resolve;
+    });
+    const device = new Device(
+      async () =>
+        new Response(
+          new ReadableStream({
+            cancel() {
+              cancelled = true;
+            },
+          }),
+        ),
+    );
+    const result = assert.rejects(
+      device.downloadBook('/book.epub', {
+        maximumBytes: 100,
+        onProgress: started,
+      }),
+      { name: 'TimeoutError' },
+    );
+    await reading;
+    test.mock.timers.tick(15_000);
+    await result;
+    assert(cancelled);
+  });
+
+  it('rejects truncated or oversized EPUBs instead of parsing partial data', async () => {
+    const truncated = new Device(
+      async () =>
+        new Response(new Uint8Array([1]), {
+          headers: { 'Content-Length': '5' },
+        }),
+    );
+    await assert.rejects(truncated.downloadBook('/book.epub', { maximumBytes: 100 }), /incomplete/);
+    const oversized = new Device(async () => new Response(new Uint8Array(10)));
+    await assert.rejects(oversized.downloadBook('/book.epub', { maximumBytes: 5 }), /exceeds/);
+  });
+});
+
 describe('EPUB metadata', () => {
   it('uses the first non-empty title and author metadata entries', async (test) => {
     const previous = Object.getOwnPropertyDescriptor(globalThis, 'DOMParser');

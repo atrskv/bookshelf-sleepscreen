@@ -34,13 +34,16 @@ function createEpubReader({ historyMetadata = false, count = 9 } = {}) {
 }
 
 describe('settings interface', () => {
-  it('uses English labels and exposes refresh and save as the only actions', async () => {
+  it('keeps refresh and save concise, with cancellation hidden until a refresh starts', async () => {
     const plugin = createPluginHarness();
     await plugin.start();
 
     const html = plugin.container.innerHTML;
     assert.doesNotMatch(html, /[А-Яа-яЁё]/u);
-    assert.equal((html.match(/<button\b/g) || []).length, 2);
+    assert.equal((html.match(/<button\b/g) || []).length, 3);
+    assert(plugin.actions.cancel.hidden);
+    assert(plugin.progress.panel.hidden);
+    assert.doesNotMatch(html, /Reads your books|Hold Shift|reload metadata/);
     assert.match(html, /Refresh library/);
     assert.match(html, /Save sleep screen/);
     assert.match(html, /The last opened book is displayed in the top-left corner\./);
@@ -204,6 +207,9 @@ describe('EPUB refresh caching', () => {
     await first.refreshLibrary();
     assert.equal(reader.downloads.length, 9);
     assert.equal(reader.metadataCache.length, 9);
+    assert(first.progress.events.some((label) => label.startsWith('Loading books')));
+    assert(first.progress.details.some((detail) => detail.includes(' MB / ')));
+    assert.equal(first.progress.bar.value, 100);
     const reads = reader.cacheReads;
     const writes = reader.cacheWrites;
     await first.refreshLibrary();
@@ -305,6 +311,64 @@ describe('EPUB refresh caching', () => {
     assert.equal(reader.downloads.length, 11);
     assert.equal(reader.metadataCache.length, 9);
     assert.equal(reader.settingsWrites, 0);
+  });
+});
+
+describe('refresh recovery', () => {
+  it('unlocks controls as soon as the preview is ready, even if caching never finishes', async () => {
+    const reader = createEpubReader({ count: 1 });
+    reader.cacheWriteGate = new Promise(() => {});
+    const plugin = createPluginHarness(reader);
+    await plugin.start();
+    await plugin.refreshLibrary();
+
+    assert.equal(plugin.actions.scan.disabled, false);
+    assert.equal(plugin.actions.apply.disabled, false);
+    assert(plugin.actions.cancel.hidden);
+    assert.equal(plugin.progress.bar.value, 100);
+    assert.match(plugin.progress.label.textContent, /^Ready/);
+    assert.equal(reader.cacheWrites, 1, 'The test must actually start the stalled cache write');
+    await plugin.saveSleepScreen();
+    assert.equal(reader.savedScreens.length, 1);
+  });
+
+  it('skips an unresponsive cache instead of leaving Refresh disabled', async () => {
+    const reader = createEpubReader({ count: 1 });
+    reader.cacheReadGate = new Promise(() => {});
+    const plugin = createPluginHarness(reader);
+    await plugin.start();
+    await plugin.refreshLibrary();
+
+    assert.equal(plugin.actions.scan.disabled, false);
+    assert.equal(plugin.actions.apply.disabled, false);
+    assert.equal(plugin.renders.length, 1);
+  });
+
+  it('cancels a stalled scan, keeps the previous preview and allows another refresh', async () => {
+    const plugin = createPluginHarness();
+    await plugin.start();
+    await plugin.refreshLibrary();
+    const previous = plugin.latestPreview();
+    const nextBook = plugin.reader.books[0];
+    openBook(plugin.reader, nextBook);
+    plugin.reader.scanGate = new Promise(() => {});
+
+    const pending = plugin.refreshLibrary();
+    assert.equal(plugin.actions.scan.disabled, true);
+    assert.equal(plugin.actions.cancel.disabled, false);
+    assert.equal(plugin.actions.cancel.hidden, false);
+    assert.equal(plugin.progress.panel.hidden, false);
+    plugin.cancelRefresh();
+    await pending;
+
+    assert.match(plugin.status.textContent, /cancelled/i);
+    assert.equal(plugin.actions.scan.disabled, false);
+    assert.equal(plugin.latestPreview(), previous);
+    assert.equal(plugin.progress.label.textContent, 'Cancelled');
+
+    delete plugin.reader.scanGate;
+    await plugin.refreshLibrary();
+    assert.equal(plugin.latestPreview().currentBook, nextBook.path);
   });
 });
 

@@ -3,7 +3,7 @@
 
   const Bookshelf =
     typeof module !== 'undefined' && module.exports ? require('./shelf.js') : root.Bookshelf;
-  const REQUEST_TIMEOUT_MS = 90_000;
+  const REQUEST_TIMEOUT_MS = 20_000;
   const MAX_JSON_BYTES = 1024 * 1024;
   const MAX_COVER_BYTES = 8 * 1024 * 1024;
   const MAX_FOLDERS = 2000;
@@ -31,6 +31,27 @@
         (error) => finish(reject, error),
       );
     });
+  }
+
+  function requestSignal(parent, milliseconds) {
+    const timeout = AbortSignal.timeout(milliseconds);
+    if (!parent) return timeout;
+    if (AbortSignal.any) return AbortSignal.any([parent, timeout]);
+    const controller = new AbortController();
+    const forwardAbort = (event) => controller.abort(event.target.reason);
+    for (const signal of [parent, timeout]) {
+      if (signal.aborted) controller.abort(signal.reason);
+      else signal.addEventListener('abort', forwardAbort, { once: true });
+    }
+    controller.signal.addEventListener(
+      'abort',
+      () => {
+        parent.removeEventListener('abort', forwardAbort);
+        timeout.removeEventListener('abort', forwardAbort);
+      },
+      { once: true },
+    );
+    return controller.signal;
   }
 
   class BookCache {
@@ -208,10 +229,10 @@
       this.request = request;
     }
 
-    async checked(url, options = {}) {
+    async checked(url, { signal, timeoutMs = REQUEST_TIMEOUT_MS, ...options } = {}) {
       const response = await this.request(url, {
         ...options,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: requestSignal(signal, timeoutMs),
       });
       if (!response.ok) {
         const error = new Error(`HTTP ${response.status}: ${url}`);
@@ -221,10 +242,10 @@
       return response;
     }
 
-    async readJson(path, optional = false) {
+    async readJson(path, optional = false, { signal } = {}) {
       let response;
       try {
-        response = await this.checked(downloadUrl(path), { cache: 'no-store' });
+        response = await this.checked(downloadUrl(path), { cache: 'no-store', signal });
       } catch (error) {
         if (optional && error.status === 404) return null;
         throw error;
@@ -239,11 +260,12 @@
       return JSON.parse(text);
     }
 
-    async readingHistory() {
+    async readingHistory({ signal } = {}) {
       const results = await Promise.allSettled([
-        this.readJson('/.crosspoint/recent.json', true),
-        this.readJson('/.crosspoint/state.json', true),
+        this.readJson('/.crosspoint/recent.json', true, { signal }),
+        this.readJson('/.crosspoint/state.json', true, { signal }),
       ]);
+      signal?.throwIfAborted();
       const warnings = [];
       const filenames = ['recent.json', 'state.json'];
       for (const [index, result] of results.entries()) {
@@ -278,31 +300,37 @@
       return bytesMatch(actual, expected);
     }
 
-    async list(path) {
+    async list(path, { signal } = {}) {
       const response = await this.checked(
         '/api/files?path=' + encodeURIComponent(Bookshelf.normalizePath(path)),
+        { signal },
       );
       const entries = await response.json();
       if (!Array.isArray(entries)) throw new Error('Unexpected /api/files response');
       return entries;
     }
 
-    async scan(path, progress = () => {}) {
+    async scan(path, progress = () => {}, { signal } = {}) {
       const queue = [Bookshelf.normalizePath(path)];
       const books = [];
       const warnings = [];
       let visitedFolders = 0;
       while (queue.length) {
+        signal?.throwIfAborted();
         const directory = queue.shift();
         visitedFolders += 1;
         if (visitedFolders > MAX_FOLDERS)
           throw new Error('More than 2000 folders; choose a smaller book folder');
-        progress(`Folders: ${visitedFolders}; books: ${books.length}`);
+        progress({ folders: visitedFolders, books: books.length });
         let entries;
         try {
-          entries = await this.list(directory);
+          entries = await this.list(directory, { signal });
         } catch (error) {
-          if (visitedFolders === 1) throw error;
+          if (
+            visitedFolders === 1 ||
+            ['AbortError', 'TimeoutError', 'TypeError'].includes(error.name)
+          )
+            throw error;
           warnings.push(`${directory}: ${error.message}`);
           continue;
         }
@@ -325,6 +353,70 @@
       }
       books.sort((first, second) => first.path.localeCompare(second.path, 'ru', { numeric: true }));
       return { books, warnings };
+    }
+
+    async downloadBook(
+      path,
+      { maximumBytes, expectedBytes = 0, onProgress = () => {}, signal } = {},
+    ) {
+      const controller = new AbortController();
+      const combined = requestSignal(signal, 180_000);
+      const forwardAbort = () => controller.abort(combined.reason);
+      combined.addEventListener('abort', forwardAbort, { once: true });
+      if (combined.aborted) forwardAbort();
+      let reader;
+      try {
+        const response = await waitFor(
+          this.checked(downloadUrl(path), {
+            cache: 'no-store',
+            signal: controller.signal,
+            timeoutMs: 180_000,
+          }),
+          REQUEST_TIMEOUT_MS,
+          'The reader did not respond. Try Refresh library again.',
+          controller.signal,
+        );
+        const total = Number(response.headers.get('Content-Length')) || expectedBytes;
+        if (total > maximumBytes) throw new Error('EPUB exceeds 24 MB.');
+        if (!response.body?.getReader) {
+          const blob = await waitFor(
+            response.blob(),
+            20_000,
+            'The EPUB download stopped responding.',
+            controller.signal,
+          );
+          if (blob.size > maximumBytes) throw new Error('EPUB exceeds 24 MB.');
+          onProgress(blob.size, total);
+          return blob;
+        }
+        reader = response.body.getReader();
+        const chunks = [];
+        let received = 0;
+        onProgress(0, total);
+        while (true) {
+          const { value, done } = await waitFor(
+            reader.read(),
+            15_000,
+            'The EPUB download stopped responding. Try Refresh library again.',
+            controller.signal,
+          );
+          if (done) break;
+          received += value.byteLength;
+          if (received > maximumBytes) throw new Error('EPUB exceeds 24 MB.');
+          chunks.push(value);
+          onProgress(received, total);
+        }
+        if (total && received !== total) {
+          const error = new Error('The EPUB download is incomplete. Try Refresh library again.');
+          error.name = 'NetworkError';
+          throw error;
+        }
+        return new Blob(chunks);
+      } finally {
+        controller.abort();
+        combined.removeEventListener('abort', forwardAbort);
+        if (reader) void reader.cancel().catch(() => {});
+      }
     }
 
     async upload(directory, name, blob) {
