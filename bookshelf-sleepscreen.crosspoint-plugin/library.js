@@ -299,8 +299,13 @@
     const packageDocument = parseXml(
       await readZipEntry(zip, packagePath, 'string', MAX_JSON_BYTES),
     );
-    const title = getElements(packageDocument, 'title')[0]?.textContent.trim();
-    const author = getElements(packageDocument, 'creator')[0]?.textContent.trim() || '';
+    const title = getElements(packageDocument, 'title')
+      .map((entry) => entry.textContent.trim())
+      .find(Boolean);
+    const author =
+      getElements(packageDocument, 'creator')
+        .map((entry) => entry.textContent.trim())
+        .find(Boolean) || '';
     const imageEntry = findCoverEntry(packageDocument);
     let imageBlob = null;
     if (

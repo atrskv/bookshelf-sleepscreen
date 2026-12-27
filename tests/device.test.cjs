@@ -1,6 +1,44 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { Device } = require('../bookshelf-sleepscreen.crosspoint-plugin/library.js');
+const { Device, readEpub } = require('../bookshelf-sleepscreen.crosspoint-plugin/library.js');
+
+describe('EPUB metadata', () => {
+  it('uses the first non-empty title and author metadata entries', async (test) => {
+    const previous = Object.getOwnPropertyDescriptor(globalThis, 'DOMParser');
+    const documentFor = (tags) => ({
+      getElementsByTagName: () => [],
+      getElementsByTagNameNS: (_, name) => tags[name] || [],
+    });
+    const documents = {
+      container: documentFor({ rootfile: [{ getAttribute: () => 'OPS/book.opf' }] }),
+      package: documentFor({
+        title: [{ textContent: ' ' }, { textContent: 'Book title' }],
+        creator: [{ textContent: '' }, { textContent: 'Author name' }],
+      }),
+    };
+    Object.defineProperty(globalThis, 'DOMParser', {
+      configurable: true,
+      value: class {
+        parseFromString(text) {
+          return documents[text];
+        }
+      },
+    });
+    test.after(() => {
+      if (previous) Object.defineProperty(globalThis, 'DOMParser', previous);
+      else delete globalThis.DOMParser;
+    });
+    const files = { 'META-INF/container.xml': 'container', 'OPS/book.opf': 'package' };
+    const zip = {
+      loadAsync: async () => ({ file: (path) => ({ async: async () => files[path] }) }),
+    };
+
+    const metadata = await readEpub(new ArrayBuffer(0), zip, false);
+    assert.equal(metadata.title, 'Book title');
+    assert.equal(metadata.author, 'Author name');
+    assert.equal(metadata.imageBlob, null);
+  });
+});
 
 describe('reading history', () => {
   it('reading history reads only recent/state, keeps firmware MRU order and reads last opened path', async () => {

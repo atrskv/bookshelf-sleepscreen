@@ -263,6 +263,9 @@ CrossPoint.registerPlugin(async (container, api) => {
       );
       book.title = metadata.title || book.title;
       book.author = metadata.author || book.author;
+      if (!book.author.trim()) {
+        warnings.push(book.path + ': No author found in EPUB metadata.');
+      }
       book.loaded = true;
       if (kind === 'cover') {
         if (metadata.imageBlob) {
