@@ -4,6 +4,7 @@
   const Bookshelf =
     typeof module !== 'undefined' && module.exports ? require('./shelf.js') : root.Bookshelf;
   const REQUEST_TIMEOUT_MS = 20_000;
+  const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
   const MAX_JSON_BYTES = 1024 * 1024;
   const MAX_COVER_BYTES = 8 * 1024 * 1024;
   const MAX_FOLDERS = 2000;
@@ -360,7 +361,7 @@
       { maximumBytes, expectedBytes = 0, onProgress = () => {}, signal } = {},
     ) {
       const controller = new AbortController();
-      const combined = requestSignal(signal, 180_000);
+      const combined = requestSignal(signal, DOWNLOAD_TIMEOUT_MS);
       const forwardAbort = () => controller.abort(combined.reason);
       combined.addEventListener('abort', forwardAbort, { once: true });
       if (combined.aborted) forwardAbort();
@@ -370,7 +371,7 @@
           this.checked(downloadUrl(path), {
             cache: 'no-store',
             signal: controller.signal,
-            timeoutMs: 180_000,
+            timeoutMs: DOWNLOAD_TIMEOUT_MS,
           }),
           REQUEST_TIMEOUT_MS,
           'The reader did not respond. Try Refresh library again.',
